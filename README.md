@@ -33,6 +33,17 @@ reasons** ("a person should look before this auto-merges"), not as automatic del
 `live_modules` and `cold_functions` are helpers for the *idea* stage: they tell the model up front which modules and
 functions nothing runs, so it doesn't spend a model call and a five-minute suite on them.
 
+## The numbers (one home PC, Nov 20 to Nov 29, 2026)
+
+| | |
+|---|---|
+| Self-improvement attempts | 1,616 |
+| Passed every test (suite, eval gate, security) | 565 |
+| Merged themselves automatically | 330 |
+| Self-merges reverted by hand in 3 days of review | 17 |
+| One week of self-merges re-checked with these checks | 277, of which 177 flagged for review |
+| Of those 177, edits to a *live* function's body | 45 (13 suspicious, 1 live harm) |
+
 ## What we learned (measured on our own loop, not a benchmark)
 
 - **The test suite is not a value signal.** "All tests pass and the new test fails on the old code" was true for
