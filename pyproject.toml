@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "evolve-guard"
+version = "0.1.0"
+description = "Static checks that stop an LLM self-improvement loop from merging changes that only look like improvements"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = []
+
+[tool.setuptools]
+packages = ["evolve_guard"]
