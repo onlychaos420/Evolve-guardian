@@ -59,6 +59,14 @@ functions nothing runs, so it doesn't spend a model call and a five-minute suite
 - **Run static checks before tests.** These checks take milliseconds; the suite takes minutes. Checking first, plus
   one repair round with the exact reason, saves a full suite run on every dead attempt.
 
+## Install
+
+```
+pip install evolve-guard
+```
+
+or straight from GitHub: `pip install git+https://github.com/onlychaos420/Evolve-guardian`
+
 ## Use
 
 ```python
