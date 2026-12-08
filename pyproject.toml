@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evolve-guard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Static checks that stop an LLM self-improvement loop from merging changes that only look like improvements"
 readme = "README.md"
 requires-python = ">=3.9"

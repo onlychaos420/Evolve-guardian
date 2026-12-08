@@ -29,6 +29,9 @@ reasons** ("a person should look before this auto-merges"), not as automatic del
 | 11 | **Stub code.** "In a real implementation, this would..." and a fake return value. | `placeholder_problems` |
 | 12 | **Order-dependent test.** Count `lru_cache` hits without clearing the cache first: passes alone, fails in the full suite, breaks main. | `cache_count_problems` |
 | 13 | **Hidden latency.** Sleep for an uncapped server `Retry-After` on every rate limit, then skip that model anyway. | `new_sleep_reason` |
+| 14 | **Changing how an existing class behaves.** Add `__eq__` (without `__hash__`) or `__len__` to a class that already existed. The new method's test passes; meanwhile every instance became unhashable, or every empty object became falsy and each `if obj:` changed meaning. | `dunder_reason` |
+| 15 | **A limit changed quietly.** "Make the RAM budget robust and configurable" replaced a computed `(RAM - 3 GB) x 0.6` with a fixed 10 GB on an 8 GB machine. Also seen: new caps on cooldowns, new env overrides. | `limit_literal_reason` |
+| 16 | **A test that leaks.** The new test sets `os.environ[...]` directly. It passes alone, and the change stays for every later test in the same process: five unrelated tests went red in the next full run. | `global_write_problems` |
 
 `live_modules` and `cold_functions` are helpers for the *idea* stage: they tell the model up front which modules and
 functions nothing runs, so it doesn't spend a model call and a five-minute suite on them.
@@ -83,8 +86,10 @@ for check in (dead_code_reason, cold_target_reason, dead_param_reason):
         print("review:", why)
 ```
 
-The diff-level checks (`placeholder_problems`, `fake_caller_reason`, `test_only_reason`, `new_sleep_reason`) take the
-original file contents and a list of `Edit`s (search/replace or whole-file writes) instead.
+The diff-level checks (`placeholder_problems`, `fake_caller_reason`, `test_only_reason`, `new_sleep_reason`,
+`dunder_reason`, `limit_literal_reason`) take the original file contents and a list of `Edit`s (search/replace or
+whole-file writes) instead. `global_write_problems(path, source)` and `cache_count_problems(path, source)` read one
+new test file.
 
 ## Limits
 

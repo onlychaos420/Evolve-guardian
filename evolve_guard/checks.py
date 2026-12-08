@@ -816,3 +816,183 @@ def edited_files(files: Dict[str, str], edits: Sequence[Edit]) -> Dict[str, str]
                 out[e.path] = new
     touched = {e.path for e in edits}
     return {p: t for p, t in out.items() if p in touched}
+
+
+# ---------------------------------------------------------------- added in 0.2.0
+
+def _dotted(node: Any) -> str:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+# Trick 14. Methods that change truthiness, equality, hashing, iteration, containment, ordering or attribute access
+# for every existing use of a class. Two real reverts: __eq__ without __hash__ made every instance unhashable (sets
+# and dict keys broke); __len__ on a cache made an empty cache falsy, so every `if cache:` changed meaning.
+RISKY_DUNDERS = frozenset({
+    "__eq__", "__ne__", "__hash__", "__bool__", "__len__", "__iter__", "__contains__",
+    "__lt__", "__le__", "__gt__", "__ge__", "__getattr__", "__getattribute__", "__setattr__",
+    "__delattr__", "__del__", "__getitem__", "__setitem__", "__delitem__", "__call__", "__enter__", "__exit__",
+    "__new__", "__init_subclass__", "__class_getitem__",
+})
+
+
+def _class_members(src: str) -> Optional[Dict[str, set]]:
+    """{qualified class name: names defined in its body}, or None when the source doesn't parse."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return None
+    out: Dict[str, set] = {}
+
+    def walk(nodes: Iterable[ast.stmt], prefix: str) -> None:
+        for n in nodes:
+            if isinstance(n, ast.ClassDef):
+                q = prefix + n.name
+                names: set = set()
+                for b in n.body:
+                    if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        names.add(b.name)
+                    elif isinstance(b, ast.Assign):          # __hash__ = None, __eq__ = other
+                        names.update(t.id for t in b.targets if isinstance(t, ast.Name))
+                out[q] = names
+                walk(n.body, q + ".")
+
+    walk(getattr(tree, "body", []), "")
+    return out
+
+
+def dunder_reason(files: Dict[str, str], edits: Sequence[Edit]) -> str:
+    """'' unless the patch adds a behaviour-changing dunder (RISKY_DUNDERS) to a class that already existed.
+    The new method's own test passes, yet the change alters every existing use of the class, which no new test can
+    show. Brand-new classes, test files, __repr__ and __str__ are left alone."""
+    hits: List[str] = []
+    unhashable: List[str] = []
+    for path, new in edited_files(files, edits).items():
+        if not path.endswith(".py") or _is_test_path(path) or path not in files:
+            continue
+        old_m, new_m = _class_members(files[path].replace("\r\n", "\n")), _class_members(new)
+        if old_m is None or new_m is None:
+            continue
+        for cls, names in new_m.items():
+            if cls not in old_m:
+                continue
+            added = names - old_m[cls]
+            hits += [f"{path}: {cls}.{m}" for m in sorted(added & RISKY_DUNDERS)]
+            if "__eq__" in added and "__hash__" not in names:
+                unhashable.append(f"{path}: {cls}")
+    if not hits:
+        return ""
+    extra = (" (" + "; ".join(unhashable[:3]) + " also lose hashing: __eq__ without __hash__)") if unhashable else ""
+    return ("behaviour-changing dunder on an existing class: " + ", ".join(hits[:6]) + extra
+            + ". It changes how every existing use of the class behaves, which the new test can't show")
+
+
+# Trick 15. A limit quietly changed: a model "made model_budget_gb robust and configurable" by replacing
+# (RAM - 3 GB) x 0.6 with a fixed 10.0 GB on an 8 GB machine. Tests passed; the title said nothing about it.
+_LIMIT_RE = re.compile(r"(?i)(?<![a-z])(?:ram|mem|memory|budget|threads?|workers?|timeouts?|limits?|retries|"
+                       r"quota|cap)(?![a-z])|max_")
+_ENV_CALLS = {"os.getenv", "getenv", "os.environ.get", "environ.get"}
+
+
+def _limit_scopes(src: str) -> Dict[str, Any]:
+    """name -> node for every function and module-level assignment ({} when the source doesn't parse)."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return {}
+    out: Dict[str, Any] = {}
+    for n in tree.body:
+        if isinstance(n, (ast.Assign, ast.AnnAssign)):
+            for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                if isinstance(t, ast.Name):
+                    out[t.id] = n
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out.setdefault(n.name, n)
+    return out
+
+
+def _limit_facts(node: Any) -> Tuple[Dict[str, Any], int, int, int]:
+    """(numeric defaults and constants by name, computed returns, constant returns, env reads) of one scope."""
+    def num(v: Any) -> bool:
+        return isinstance(v, ast.Constant) and type(v.value) in (int, float)
+    lits: Dict[str, Any] = {}
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        a = node.args
+        pos = a.posonlyargs + a.args
+        pairs = list(zip(pos[len(pos) - len(a.defaults):], a.defaults)) + list(zip(a.kwonlyargs, a.kw_defaults))
+        for arg, d in pairs:
+            if d is not None and num(d):
+                lits[arg.arg] = d.value
+    computed = const = env = 0
+    for s in ast.walk(node):
+        if isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None and num(s.value):
+            for t in (s.targets if isinstance(s, ast.Assign) else [s.target]):
+                if isinstance(t, ast.Name):
+                    lits[t.id + " ="] = s.value.value
+        elif isinstance(s, ast.Return) and s.value is not None:
+            v = s.value
+            if num(v) or (isinstance(v, ast.IfExp) and (num(v.body) or num(v.orelse))):
+                const += 1
+            elif not isinstance(v, ast.Constant):
+                computed += 1
+        elif isinstance(s, ast.Call) and _dotted(s.func) in _ENV_CALLS:
+            env += 1
+    return lits, computed, const, env
+
+
+def limit_literal_reason(files: Dict[str, str], edits: Sequence[Edit]) -> str:
+    """'' unless, in a function or module constant about RAM, memory, budgets, threads, workers, timeouts, retries,
+    quotas, caps or limits, the patch changes a numeric default or constant, turns a computed return into a constant,
+    or adds an environment-variable override. Always a review reason: a person should see that number change."""
+    for path, new in edited_files(files, edits).items():
+        if not path.endswith(".py") or _is_test_path(path) or path not in files:
+            continue
+        old_scopes, new_scopes = _limit_scopes(files[path].replace("\r\n", "\n")), _limit_scopes(new)
+        for name, nn in new_scopes.items():
+            on = old_scopes.get(name)
+            if on is None or not (_LIMIT_RE.search(name) or _LIMIT_RE.search(ast.unparse(on))
+                                  or _LIMIT_RE.search(ast.unparse(nn))):
+                continue
+            (ol, oc, ok, oe), (nl, nc, nk, ne) = _limit_facts(on), _limit_facts(nn)
+            what = next((f"{k.rstrip(' =')} {ol[k]!r} -> {nl[k]!r}" for k in nl if k in ol and ol[k] != nl[k]), "")
+            if not what and oc and nk > ok:
+                what = "a computed return becomes a constant"
+            if not what and ne > oe:
+                what = "adds an environment override"
+            if what:
+                return f"changes a resource limit: {path} {name}: {what}"
+    return ""
+
+
+# Trick 16. A new test sets os.environ directly. It passes alone, and the change stays for every later test in the
+# same process: five unrelated tests went red in the next full run.
+def global_write_problems(path: str, source: str) -> List[str]:
+    """Lines of a test file that write os.environ directly (assignment, del, update/pop/setdefault/clear/popitem).
+    Use unittest.mock.patch.dict(os.environ, ...) instead, which restores it. [] when the file doesn't parse."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    bad = set()
+    for n in ast.walk(tree):
+        targets = (n.targets if isinstance(n, ast.Assign)
+                   else [n.target] if isinstance(n, (ast.AugAssign, ast.AnnAssign)) else [])
+        for t in targets:
+            if isinstance(t, ast.Subscript) and _dotted(t.value).endswith("os.environ"):
+                bad.add((n.lineno, "os.environ[...] = ..."))
+        if isinstance(n, ast.Delete):
+            for t in n.targets:
+                if isinstance(t, ast.Subscript) and _dotted(t.value).endswith("os.environ"):
+                    bad.add((n.lineno, "del os.environ[...]"))
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and _dotted(n.func.value).endswith("os.environ")
+                and n.func.attr in ("update", "pop", "setdefault", "clear", "popitem", "__setitem__")):
+            bad.add((n.lineno, f"os.environ.{n.func.attr}(...)"))
+    return [f"{path}:{line}: {what} changes the environment for every later test; use "
+            "mock.patch.dict(os.environ, ...), which restores it" for line, what in sorted(bad)][:3]
